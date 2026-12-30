@@ -161,7 +161,8 @@ Hold the face and talk. Let go when you are done. Poo thinks for a moment, then 
 ## Privacy and terms
 
 - Your kid's voice is sent to Google (Gemini) and Poo's replies are sent to ElevenLabs as text. On the **free tier of the Gemini API, Google may use the data to improve its products and humans may review it**. With billing enabled (paid tier) it does not. Poo's usage costs very little.
-- Conversations are stored only on your own server (`data/conversations.jsonl`), unless you turn that off.
+- Conversations are stored only on your own server (`data/conversations.jsonl`) and shown in its log, unless you set `POO_LOG_CONVERSATIONS=0`.
+- **Home network traffic is not encrypted.** With `SERVER_LAN_IP` set, Poo talks to the server over plain HTTP at home, so `POO_KEY` and the audio could be read by anyone on your Wi-Fi; the same key is sent in the clear to port 7000 by `tools/poo_voice.py`. Leave `SERVER_LAN_IP` unset to always use HTTPS. Traffic over the internet is always HTTPS with certificate checks.
 - Check the terms of the services you use, including their rules about children and minors, before you give Poo to a kid. You are responsible for how you use them.
 
 ## Repository layout

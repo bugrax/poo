@@ -161,7 +161,8 @@ Yüze basılı tut ve konuş. Bitince bırak. Poo biraz düşünür, sonra ağz�
 ## Gizlilik ve kullanım koşulları
 
 - Çocuğunun sesi Google'a (Gemini), Poo'nun cevapları da yazı olarak ElevenLabs'e gider. **Gemini API'nin ücretsiz katmanında Google verileri ürünlerini geliştirmek için kullanabilir ve insanlar inceleyebilir.** Faturalandırma açıkken (ücretli katman) kullanmaz. Poo'nun kullanımı çok ucuza gelir.
-- Konuşmalar yalnızca kendi sunucunda (`data/conversations.jsonl`) tutulur; istersen kapatabilirsin.
+- Konuşmalar yalnızca kendi sunucunda (`data/conversations.jsonl`) tutulur ve sunucunun günlüğünde görünür; `POO_LOG_CONVERSATIONS=0` ile kapatabilirsin.
+- **Ev ağındaki trafik şifreli değil.** `SERVER_LAN_IP` tanımlıysa Poo evde sunucuyla düz HTTP ile konuşur; `POO_KEY` ve ses, Wi-Fi'ndaki herkes tarafından okunabilir. `tools/poo_voice.py` da aynı anahtarı 7000 portuna şifresiz gönderir. Her zaman HTTPS kullanması için `SERVER_LAN_IP`'yi tanımlama. İnternet üzerinden trafik her zaman sertifika kontrollü HTTPS'tir.
 - Poo'yu bir çocuğa vermeden önce kullandığın servislerin koşullarını, çocuklar ve reşit olmayanlarla ilgili kuralları dahil, kontrol et. Nasıl kullandığından sen sorumlusun.
 
 ## Klasörler

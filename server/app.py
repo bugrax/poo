@@ -8,8 +8,8 @@ The server then:
   2. speaks the answer with ElevenLabs and streams the raw PCM to Poo as it arrives.
 
 Settings come from environment variables (see poo.env.example). API keys are never logged.
-Conversations are appended to $POO_DATA/conversations.jsonl on this machine so a parent can read them
-(set POO_LOG_CONVERSATIONS=0 to turn that off).
+Conversations are appended to $POO_DATA/conversations.jsonl on this machine so a parent can read them, and
+shown in the server log (set POO_LOG_CONVERSATIONS=0 to turn both off).
 """
 import base64, io, json, logging, os, re, time, urllib.parse, wave
 
@@ -184,7 +184,7 @@ class Brain:
         try:
             data = json.loads(text)
         except ValueError:
-            raise RuntimeError(f'Gemini did not return JSON: {text[:200]}')
+            raise RuntimeError(f'Gemini did not return JSON ({len(text)} characters)')
         heard, reply = (data.get('heard') or '').strip(), clean(data.get('reply') or '')
         if not heard or not reply:
             return heard, L['didnt_hear']
@@ -290,7 +290,10 @@ async def talk(req: web.Request):
     record['total_ms'] = int((time.time() - t0) * 1000)
     record['first_audio_ms'] = int((t2 - t0) * 1000) + (record.get('tts_first_ms') or 0)
     save(record)
-    log.info('heard=%r reply=%r first_audio=%sms', heard, reply, record['first_audio_ms'])
+    if LOG_CONVERSATIONS:                                       # the kid's words stay out of logs unless asked for
+        log.info('heard=%r reply=%r first_audio=%sms', heard, reply, record['first_audio_ms'])
+    else:
+        log.info('heard %d chars, replied %d chars, first_audio=%sms', len(heard), len(reply), record['first_audio_ms'])
     await resp.write_eof()
     return resp
 
