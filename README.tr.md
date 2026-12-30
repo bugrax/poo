@@ -65,7 +65,7 @@ Kartın 12 pinli soketi:
 
 Kasada güç arkadaki USB-C soketten gelir: kartın kendi USB'sini ve arka soketi asla aynı anda takma. Amfinin GAIN ve SD pinleri boş kalır. Hoparlör tellerinden hiçbiri GND'ye değmemeli: amfinin iki çıkışı da sinyal taşır.
 
-Adım adım, animasyonlu kablolama rehberi (her şeyi multimetreyle nasıl kontrol edeceğin dahil) [`docs/wiring/`](docs/wiring/index.html) içinde (sağ üstten Türkçe seçilebilir).
+Adım adım, animasyonlu kablolama rehberi (her şeyi multimetreyle nasıl kontrol edeceğin dahil) **[bugrax.github.io/poo/wiring](https://bugrax.github.io/poo/wiring/?lang=tr)** adresinde (kaynağı [`docs/wiring/`](docs/wiring/index.html)).
 
 ## 3D baskı kasa
 

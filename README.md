@@ -65,7 +65,7 @@ The board's 12-pin connector:
 
 In the case, power comes in through the rear USB-C socket: never plug the board's own USB and the rear socket in at the same time. The amp's GAIN and SD pins stay unconnected. Neither speaker wire may touch GND: both amp outputs carry signal.
 
-An animated, step-by-step wiring guide (with how to check everything with a multimeter) is in [`docs/wiring/`](docs/wiring/index.html).
+An animated, step-by-step wiring guide (with how to check everything with a multimeter) is at **[bugrax.github.io/poo/wiring](https://bugrax.github.io/poo/wiring/)** (source in [`docs/wiring/`](docs/wiring/index.html)).
 
 ## 3D-printed case
 
