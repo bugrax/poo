@@ -1,0 +1,12 @@
+secrets.h
+build/
+__pycache__/
+*.pyc
+.DS_Store
+*.env
+!*.env.example
+.venv/
+tools/voice.json
+tools/voice-candidates/
+server/data/
+*.bak

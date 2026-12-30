@@ -1,0 +1,13 @@
+# Poo server: Gemini listens to the kid and answers, ElevenLabs speaks the answer in Poo's voice.
+services:
+  poo:
+    build: .
+    container_name: poo-server
+    restart: unless-stopped
+    env_file: poo.env
+    environment:
+      - TZ=Europe/Istanbul    # timestamps in conversations.jsonl; set your own time zone
+    ports:
+      - "8790:8790"
+    volumes:
+      - ./data:/data
