@@ -8,12 +8,13 @@
 // 3 s open/close setup. While in setup with no phone connected Poo rescans now and then, and
 // leaves setup when a known network shows up.
 //
-// Server: on the built-in home network (WIFI_SSID) and with SERVER_LAN_IP set, Poo talks to the
-// server directly over the LAN (http://SERVER_LAN_IP:SERVER_LAN_PORT). Everywhere else it uses
-// https://SERVER_HOST SERVER_PREFIX (roots in certs.h).
+// Server (POO_GEMINI_LIVE == 0): on the built-in home network (WIFI_SSID) and with SERVER_LAN_IP
+// set, Poo talks to the server directly over the LAN (http://SERVER_LAN_IP:SERVER_LAN_PORT).
+// Everywhere else it uses https://SERVER_HOST SERVER_PREFIX (roots in certs.h).
+// Serverless (POO_GEMINI_LIVE == 1): once connected to Wi-Fi, Poo connects directly to the Gemini
+// Live API (generativelanguage.googleapis.com) via gemini_live.h — no backend server needed.
 #pragma once
 #include <WiFi.h>
-#include <NetworkClientSecure.h>
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <Preferences.h>
@@ -21,19 +22,91 @@
 #include "qrcode.h"
 #include "config.h"
 #include "lang.h"
+#if POO_GEMINI_LIVE
+#include "persona.h"
+
+#ifndef GEMINI_LANG_CODE
+#define GEMINI_LANG_CODE GEMINI_DEFAULT_LANG_CODE
+#endif
+
+// ---------------------------------------------------------------- runtime Gemini config (NVS "poo-cfg")
+static const char *CFG_NAMESPACE = "poo-cfg";
+static char cfgGeminiKey[128] = GEMINI_API_KEY;
+static char cfgGeminiVoice[64] = GEMINI_VOICE;
+static char cfgGeminiLang[16] = GEMINI_LANG_CODE;
+static char cfgGeminiModel[64] = GEMINI_MODEL;
+static float cfgGeminiPitch = GEMINI_CARTOON_PITCH;
+static bool cfgKeyFromNvs = false;
+static volatile bool geminiReconnectRequest = false;
+
+static void copyStr(char *dst, size_t cap, const char *src) {
+  if (!cap) return;
+  strncpy(dst, src ? src : "", cap - 1);
+  dst[cap - 1] = '\0';
+}
+
+static void loadGeminiConfig() {
+  copyStr(cfgGeminiKey, sizeof(cfgGeminiKey), GEMINI_API_KEY);
+  copyStr(cfgGeminiVoice, sizeof(cfgGeminiVoice), GEMINI_VOICE);
+  copyStr(cfgGeminiLang, sizeof(cfgGeminiLang), GEMINI_LANG_CODE);
+  copyStr(cfgGeminiModel, sizeof(cfgGeminiModel), GEMINI_MODEL);
+  cfgGeminiPitch = GEMINI_CARTOON_PITCH;
+  cfgKeyFromNvs = false;
+
+  Preferences p;
+  if (!p.begin(CFG_NAMESPACE, true)) return;
+  String k = p.getString("key", "");
+  String v = p.getString("voice", "");
+  String l = p.getString("lang", "__unset__");
+  String m = p.getString("model", "");
+  if (p.isKey("pitch")) cfgGeminiPitch = p.getFloat("pitch", GEMINI_CARTOON_PITCH);
+  p.end();
+  if (k.length()) { copyStr(cfgGeminiKey, sizeof(cfgGeminiKey), k.c_str()); cfgKeyFromNvs = true; }
+  if (v.length()) copyStr(cfgGeminiVoice, sizeof(cfgGeminiVoice), v.c_str());
+  if (l != "__unset__") copyStr(cfgGeminiLang, sizeof(cfgGeminiLang), l.c_str());
+  if (m.length()) copyStr(cfgGeminiModel, sizeof(cfgGeminiModel), m.c_str());
+  Serial.printf("[cfg] voice=%s lang=%s model=%s pitch=+%.1f key=%s\n",
+                cfgGeminiVoice, cfgGeminiLang[0] ? cfgGeminiLang : "auto",
+                cfgGeminiModel, cfgGeminiPitch,
+                cfgKeyFromNvs ? "nvs" : (cfgGeminiKey[0] ? "builtin" : "missing"));
+}
+
+static void saveGeminiConfig(const String &voice, const String &lang, const String &model, const String &key, float pitch) {
+  Preferences p;
+  p.begin(CFG_NAMESPACE, false);
+  if (voice.length()) p.putString("voice", voice);
+  p.putString("lang", lang);
+  if (model.length()) p.putString("model", model);
+  if (key.length()) p.putString("key", key);
+  if (pitch < 0.0f) pitch = 0.0f;
+  if (pitch > 12.0f) pitch = 12.0f;
+  p.putFloat("pitch", pitch);
+  p.end();
+  loadGeminiConfig();
+  geminiReconnectRequest = true;
+}
+#else
+#include <NetworkClientSecure.h>
 #include "certs.h"
+#endif
 
 enum NetMode : uint8_t { NET_SEARCHING, NET_CONNECTING, NET_CONNECTED, NET_SETUP };
 static volatile NetMode netMode = NET_SEARCHING;
 static volatile bool wifiUp = false;
+#if !POO_GEMINI_LIVE
 static volatile bool atHome = false;           // on the built-in home network: use the LAN server
+#endif
 static char netText[40] = TXT_WIFI_SEARCHING;  // the line under the face
 static char setupText[40] = "";                // bottom line of the setup screen
 static volatile int8_t soundRequest = 0;       // ask the audio task for a sound: 1 happy, -1 sad, 2 setup opened
+#if POO_GEMINI_LIVE
+static volatile bool geminiWarmupRequest = false;  // on the first connection, pre-warm the Gemini Live WebSocket
+#else
 static volatile bool selfTestRequest = false;  // on the first connection, try the server over the internet once
+#endif
 static volatile bool setupToggleRequest = false;   // 5 taps: open/close setup
 
-static WiFiServer audioPort(7000);             // plays audio pushed over the network (raw PCM, 16 kHz, 16-bit, mono)
+static WiFiServer audioPort(7000);             // plays audio pushed over the network (16 kHz or 24 kHz PCM)
 static volatile bool audioPortOpen = false;
 
 // ---------------------------------------------------------------- known networks (NVS)
@@ -102,7 +175,15 @@ static void factoryReset() {
   p.clear();
   p.putBool("nohome", true);
   p.end();
+#if POO_GEMINI_LIVE
+  Preferences c;
+  c.begin(CFG_NAMESPACE, false);
+  c.clear();
+  c.end();
+  Serial.println("[net] factory reset: networks and Gemini config forgotten, restarting");
+#else
   Serial.println("[net] factory reset: networks forgotten, restarting");
+#endif
   delay(300);
   ESP.restart();
 }
@@ -244,7 +325,7 @@ static const char PAGE_HEAD[] = "<!doctype html><html lang=" HTML_LANG "><meta c
 <style>body{font-family:system-ui,sans-serif;background:#7a4a26;color:#fff;margin:0 auto;padding:18px;max-width:460px}
 h1{font-size:22px}.k{background:#fff;color:#222;border-radius:14px;padding:14px;margin:14px 0}
 label{display:block;padding:9px 2px;border-bottom:1px solid #eee}small{color:#777;float:right}
-input[type=text],input[type=password]{width:100%;box-sizing:border-box;font-size:17px;padding:10px;margin:6px 0 10px;border:1px solid #bbb;border-radius:8px}
+input[type=text],input[type=password],select{width:100%;box-sizing:border-box;font-size:17px;padding:10px;margin:6px 0 10px;border:1px solid #bbb;border-radius:8px;background:#fff}
 button{width:100%;font-size:18px;padding:12px;border:0;border-radius:10px;background:#5adc6e;color:#123;font-weight:600}
 a{color:#ffe7b0}</style>)";
 
@@ -266,8 +347,96 @@ static void pageRoot() {
        "<label style='border:0'><input type=checkbox onclick=\"p.type=this.checked?'text':'password'\"> " PG_SHOW_PASSWORD "</label>"
        "<button>" PG_CONNECT "</button></div></form><p><a href=/scan>" PG_RESCAN "</a></p>"
        "<p>" PG_REMEMBERS "</p>";
+
+#if POO_GEMINI_LIVE
+  struct VoicePreset { const char *id; const char *label; };
+  static const VoicePreset PRESETS[] = {
+      // Playful / bright / kids-friendly picks first
+      {"Puck",                 "Puck — upbeat, cheerful"},
+      {"Leda",                 "Leda — youthful, energetic, high"},
+      {"Laomedeia",            "Laomedeia — upbeat, high pitch"},
+      {"Zephyr",               "Zephyr — bright, high pitch"},
+      {"Vindemiatrix",         "Vindemiatrix — gentle (kids)"},
+      {"Fenrir",               "Fenrir — excitable, high energy"},
+      {"Autonoe",              "Autonoe — bright, enthusiastic"},
+      {"Aoede",                "Aoede — breezy, light"},
+      {"Sadachbia",            "Sadachbia — lively, animated"},
+      {"Achernar",             "Achernar — soft, high pitch"},
+      {"Sulafat",              "Sulafat — warm, inviting"},
+      {"Callirrhoe",           "Callirrhoe — easy-going, casual"},
+      // Turkish native extended presets
+      {"tr-tr-tutor-1",        "tr-tr-tutor-1 — Turkish warm/energetic"},
+      {"tr-tr-storyteller-1",  "tr-tr-storyteller-1 — Turkish storyteller"},
+      // Remaining standard Gemini named voices
+      {"Achird",               "Achird — friendly, warm"},
+      {"Algenib",              "Algenib — gravelly, low"},
+      {"Algieba",              "Algieba — smooth, relaxed"},
+      {"Alnilam",              "Alnilam — firm, direct"},
+      {"Charon",               "Charon — informative, steady"},
+      {"Despina",              "Despina — smooth, mellow"},
+      {"Enceladus",            "Enceladus — breathy, soft"},
+      {"Erinome",              "Erinome — clear, articulate"},
+      {"Gacrux",               "Gacrux — mature, authoritative"},
+      {"Iapetus",              "Iapetus — clear, crisp"},
+      {"Kore",                 "Kore — firm, direct"},
+      {"Orus",                 "Orus — firm, serious"},
+      {"Pulcherrima",          "Pulcherrima — confident, direct"},
+      {"Rasalgethi",           "Rasalgethi — informative, measured"},
+      {"Sadaltager",           "Sadaltager — knowledgeable, steady"},
+      {"Schedar",              "Schedar — even, balanced"},
+      {"Umbriel",              "Umbriel — easy-going, low"},
+      {"Zubenelgenubi",        "Zubenelgenubi — casual, laid-back"},
+  };
+  bool inPresets = false;
+  h += "<form method=post action=/gemini><div class=k><b>" PG_GEMINI_TITLE "</b>"
+       "<label style='border:0;padding-top:10px'>" PG_VOICE_LABEL "<select name=v>";
+  for (const auto &pv : PRESETS) {
+    bool sel = (strcasecmp(cfgGeminiVoice, pv.id) == 0);
+    if (sel) inPresets = true;
+    h += String("<option value=\"") + pv.id + "\"" + (sel ? " selected" : "") + ">" + pv.label + "</option>";
+  }
+  h += "</select></label>"
+       "<label style='border:0'>" PG_VOICE_CUSTOM "<input type=text name=v2 maxlength=63 placeholder=\"e.g. tr-tr-tutor-1, en-us-storyteller-1\" value=\"" +
+       (inPresets ? String("") : htmlEscape(String(cfgGeminiVoice))) + "\" autocapitalize=none autocorrect=off></label>"
+       "<label style='border:0'>" PG_CARTOON_LABEL "<select name=c>"
+       "<option value=\"0\"" + String(cfgGeminiPitch < 0.5f ? " selected" : "") + ">" PG_CARTOON_OFF "</option>"
+       "<option value=\"2.0\"" + String(cfgGeminiPitch >= 0.5f && cfgGeminiPitch < 2.75f ? " selected" : "") + ">" PG_CARTOON_LIGHT "</option>"
+       "<option value=\"3.5\"" + String(cfgGeminiPitch >= 2.75f && cfgGeminiPitch < 4.25f ? " selected" : "") + ">" PG_CARTOON_MED "</option>"
+       "<option value=\"5.0\"" + String(cfgGeminiPitch >= 4.25f ? " selected" : "") + ">" PG_CARTOON_HIGH "</option>"
+       "</select></label>"
+       "<label style='border:0'>" PG_LANG_LABEL "<select name=l>"
+       "<option value=\"\"" + String(cfgGeminiLang[0] == '\0' ? " selected" : "") + ">" PG_LANG_AUTO "</option>"
+       "<option value=\"en-US\"" + String(strcmp(cfgGeminiLang, "en-US") == 0 ? " selected" : "") + ">" PG_LANG_EN "</option>"
+       "<option value=\"tr-TR\"" + String(strcmp(cfgGeminiLang, "tr-TR") == 0 ? " selected" : "") + ">" PG_LANG_TR "</option>"
+       "</select></label>"
+       "<label style='border:0'>" PG_MODEL_LABEL "<input type=text name=m value=\"" + htmlEscape(String(cfgGeminiModel)) +
+       "\" autocapitalize=none autocorrect=off></label>"
+       "<label style='border:0'>" PG_APIKEY_LABEL " <small>(" +
+       (cfgKeyFromNvs ? PG_KEY_SAVED : (cfgGeminiKey[0] ? PG_KEY_BUILTIN : PG_KEY_MISSING)) +
+       ")</small><input type=password name=k placeholder=\"" PG_APIKEY_HINT "\" autocapitalize=none autocorrect=off autocomplete=off></label>"
+       "<button>" PG_SAVE_GEMINI "</button></div></form>";
+#endif
   sendPage(200, h);
 }
+
+#if POO_GEMINI_LIVE
+static void pageGemini() {
+  String v = web.arg("v2");
+  v.trim();
+  if (!v.length()) { v = web.arg("v"); v.trim(); }
+  if (v.length() > 63) v = v.substring(0, 63);
+  String l = web.arg("l");
+  l.trim();
+  String m = web.arg("m");
+  m.trim();
+  String k = web.arg("k");
+  k.trim();
+  float c = web.arg("c").toFloat();
+  saveGeminiConfig(v, l, m, k, c);
+  soundRequest = 1;
+  sendPage(200, "<h1>" PG_SAVED_TITLE "</h1><div class=k><p>" PG_SAVED_TEXT "</p></div><p><a href=/>" PG_GO_BACK "</a></p>");
+}
+#endif
 
 static void pageSave() {
   String s = web.arg("s2");
@@ -311,6 +480,9 @@ static void openSetup(const char *reason, uint32_t now) {
   if (!webRoutesAdded) {
     web.on("/", HTTP_GET, pageRoot);
     web.on("/save", HTTP_POST, pageSave);
+#if POO_GEMINI_LIVE
+    web.on("/gemini", HTTP_POST, pageGemini);
+#endif
     web.on("/scan", HTTP_GET, pageScan);
     web.onNotFound(pageNotFound);
     webRoutesAdded = true;
@@ -337,12 +509,20 @@ static void closeSetup() {
 
 // ---------------------------------------------------------------- connecting
 static uint32_t connectStart = 0, lostSince = 0;
+#if POO_GEMINI_LIVE
+static bool otaStarted = false, warmupDone = false;
+
+static void updateNetText() {
+  snprintf(netText, sizeof netText, "%s", WiFi.localIP().toString().c_str());
+}
+#else
 static bool otaStarted = false, selfTestDone = false;
 
 static void updateNetText() {
   if (atHome) snprintf(netText, sizeof netText, "%s", WiFi.localIP().toString().c_str());
   else snprintf(netText, sizeof netText, "%.30s", WiFi.SSID().c_str());
 }
+#endif
 
 static void connectTo(int k, uint32_t now) {
   const WifiNet &a = knownNets[k];
@@ -357,14 +537,21 @@ static void onConnected() {
   netMode = NET_CONNECTED;
   wifiUp = true;
   lostSince = 0;
+#if !POO_GEMINI_LIVE
 #ifdef WIFI_SSID
   atHome = WiFi.SSID() == WIFI_SSID;
 #else
   atHome = false;
 #endif
+#endif
   updateNetText();
+#if POO_GEMINI_LIVE
+  Serial.printf("[net] connected: %s, IP %s, signal %d dBm, channel %d\n", WiFi.SSID().c_str(),
+                WiFi.localIP().toString().c_str(), (int)WiFi.RSSI(), (int)WiFi.channel());
+#else
   Serial.printf("[net] connected: %s, IP %s, signal %d dBm, channel %d%s\n", WiFi.SSID().c_str(),
                 WiFi.localIP().toString().c_str(), (int)WiFi.RSSI(), (int)WiFi.channel(), atHome ? " (home)" : "");
+#endif
   if (!otaStarted) {
     ArduinoOTA.setHostname("poo");
     ArduinoOTA.setPassword(OTA_PASS);
@@ -380,7 +567,11 @@ static void onConnected() {
     audioPortOpen = true;
     Serial.println("[net] audio port open: 7000");
   }
+#if POO_GEMINI_LIVE
+  if (!warmupDone) { warmupDone = true; geminiWarmupRequest = true; }
+#else
   if (!selfTestDone) { selfTestDone = true; selfTestRequest = true; }
+#endif
 }
 
 static void netBegin() {
@@ -391,6 +582,9 @@ static void netBegin() {
   WiFi.setSleep(false);                        // no power saving: keeps audio latency low
   migrateLegacyStorage();
   loadKnownNetworks();
+#if POO_GEMINI_LIVE
+  loadGeminiConfig();
+#endif
   Serial.printf("[net] %d known networks; scanning\n", knownCount);
 }
 
@@ -492,6 +686,7 @@ static void netLoop(uint32_t now) {
   }
 }
 
+#if !POO_GEMINI_LIVE
 // ---------------------------------------------------------------- server
 static WiFiClient plainClient;
 static NetworkClientSecure tlsClient;
@@ -546,3 +741,4 @@ static void internetSelfTest() {
   tlsClient.stop();
   Serial.printf("[server] internet self-test: %s (%lu ms)\n", first.c_str(), (unsigned long)(millis() - t0));
 }
+#endif

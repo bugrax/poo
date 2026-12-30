@@ -7,15 +7,15 @@
 //   - Plays a short tune at startup                           -> amp and speaker check
 //   - Shows Poo's face, blinking now and then                 -> display check
 //   - The green ring around the edge follows the sound level  -> microphone check
-//   - Hold the screen: Poo listens and records (up to 6 s).
-//     Let go: the recording goes to the server and the spoken reply plays while it streams in,
-//     with the mouth moving. If the server can't be reached Poo plays the recording back.
-//   - Serial port at 115200: levels, touches and errors
+//   - Hold the screen: Poo listens and records (up to 6 s at 16 kHz).
+//     Let go: the recording goes straight to Gemini Live (gemini-live-1) over wss:// and the
+//     native 24 kHz spoken reply plays while it streams in, with the mouth moving. If Gemini
+//     can't be reached Poo plays the recording back.
+//   - Serial port at 115200: levels, touches, transcripts and errors
 //   - Network (net.h): joins a known Wi-Fi network; if there is none it opens its own setup
 //     network and shows a QR code on the screen. Five quick taps within 3 s open/close setup.
-//     On the home network it can talk to the server directly over the LAN, elsewhere over HTTPS.
-//   - TCP port 7000: "POO1 <POO_KEY>\n" followed by raw PCM plays that audio;
-//     "POO1 <POO_KEY> RESET\n" is a factory reset (forgets all Wi-Fi networks).
+//   - TCP port 7000: "POO1 <POO_KEY>\n" (16 kHz PCM) or "POO1 <POO_KEY> 24000\n" (24 kHz PCM)
+//     followed by raw PCM plays that audio; "POO1 <POO_KEY> RESET\n" is a factory reset.
 //
 // Build and upload:  ./flash.sh -m
 
@@ -26,6 +26,10 @@
 #include "config.h"
 #include "lang.h"
 #include "net.h"
+#if POO_GEMINI_LIVE
+#include "persona.h"
+#include "gemini_live.h"
+#endif
 
 // ---------------------------------------------------------------- display
 static Arduino_DataBus *bus = new Arduino_ESP32SPI(
@@ -41,6 +45,9 @@ static const uint16_t C_PUPIL  = RGB(25, 15, 10);
 static const uint16_t C_MOUTH  = RGB(60, 25, 12);
 static const uint16_t C_TONGUE = RGB(235, 110, 120);
 static const uint16_t C_GREEN  = RGB(90, 220, 110);
+#if POO_GEMINI_LIVE
+static const uint16_t C_YELLOW = RGB(245, 195, 65);
+#endif
 static const uint16_t C_RED    = RGB(240, 60, 50);
 static const uint16_t C_TEXT   = RGB(245, 225, 200);
 
@@ -61,26 +68,42 @@ static volatile float chDb[2] = {-120, -120};   // diagnostics: 24-bit level of 
 static volatile int32_t chMean[2] = {0, 0};
 static volatile uint32_t rawL = 0, rawR = 0;
 
-static const size_t REC_MAX = (size_t)SAMPLE_RATE * REC_MAX_SEC;
-static int16_t *recBuf = nullptr;         // in PSRAM
-static volatile size_t recLen = 0;
+static const size_t REC_MAX = (size_t)MIC_SAMPLE_RATE * REC_MAX_SEC;
+static int16_t *recBuf = nullptr;         // in PSRAM (16 kHz mono 16-bit)
+static volatile size_t recLen = 0;          // samples stored in recBuf[0..recLen)
+static volatile size_t recTotalSamples = 0; // total samples captured during the current press (monotonic)
+#if POO_GEMINI_LIVE
+static size_t recSent = 0;                  // Core 0 only: live-stream cursor into recBuf
+static bool recWrapped = false;             // Core 0 only: true if speech exceeded REC_MAX (15 s) and wrapped
+static bool liveInputActive = false;        // Core 0 only: true while streaming mic live to warm Gemini WS
+static bool liveInputFailed = false;        // Core 0 only: true after a mid-turn send error (falls back to buffered)
+static volatile bool interruptRequested = false; // Core 1 -> Core 0: touch pressed during playback/thinking
+static volatile bool touchHeld = false;          // Core 1 -> Core 0: whether finger is currently held down
+static const size_t LIVE_MIN_START_SAMPLES = (size_t)MIC_SAMPLE_RATE * 35 / 100; // 350 ms (> 300 ms tap threshold)
+static const size_t LIVE_CHUNK_SAMPLES = 1536; // 96 ms = 3072 bytes -> exact 4096 base64 chars
+#endif
 
-static const int CHUNK = 256;             // 16 ms
+static const int CHUNK = 256;             // 16 ms at 16 kHz (mic)
+#if POO_GEMINI_LIVE
+static const int AMP_CHUNK = 384;         // 16 ms at 24 kHz (amp)
+#else
+static const int AMP_CHUNK = 256;         // 16 ms at 16 kHz (amp)
+#endif
 
-// A short note with a soft start and end so the speaker doesn't click.
+// A short note with a soft start and end so the speaker doesn't click (24 kHz amp).
 static void playTone(float freq, int ms, float vol) {
-  static int16_t buf[CHUNK * 2];
+  static int16_t buf[AMP_CHUNK * 2];
   static float ph = 0;
-  const int total = SAMPLE_RATE * ms / 1000;
-  const int ramp = SAMPLE_RATE / 200;     // 5 ms
-  for (int i = 0; i < total; i += CHUNK) {
-    for (int k = 0; k < CHUNK; k++) {
+  const int total = AMP_SAMPLE_RATE * ms / 1000;
+  const int ramp = AMP_SAMPLE_RATE / 200; // 5 ms
+  for (int i = 0; i < total; i += AMP_CHUNK) {
+    for (int k = 0; k < AMP_CHUNK; k++) {
       int n = i + k;
       float env = 1.0f;
       if (n < ramp) env = (float)n / ramp;
       else if (n > total - ramp) env = fmaxf(0.0f, (float)(total - n) / ramp);
       float s = (n < total) ? sinf(ph) * vol * env * 32767.0f : 0.0f;
-      ph += 2.0f * (float)M_PI * freq / SAMPLE_RATE;
+      ph += 2.0f * (float)M_PI * freq / AMP_SAMPLE_RATE;
       if (ph > 2.0f * (float)M_PI) ph -= 2.0f * (float)M_PI;
       buf[2 * k] = buf[2 * k + 1] = (int16_t)s;
       mouthLevel = env * 0.8f;
@@ -91,7 +114,7 @@ static void playTone(float freq, int ms, float vol) {
 }
 
 static void playSilence(int ms) {
-  static int16_t z[CHUNK * 2] = {0};
+  static int16_t z[AMP_CHUNK * 2] = {0};
   for (int t = 0; t < ms; t += 16) amp.write((uint8_t *)z, sizeof(z));
 }
 
@@ -130,7 +153,10 @@ static void micChunk() {
     if (v < -32768) v = -32768;
     acc += (double)v * v;
     if (abs(v) > pk) pk = abs(v);
-    if (state == ST_REC && recLen < REC_MAX) { size_t n = recLen; recBuf[n] = (int16_t)v; recLen = n + 1; }
+    if (state == ST_REC) {
+      recTotalSamples = recTotalSamples + 1;
+      if (recLen < REC_MAX) { size_t n = recLen; recBuf[n] = (int16_t)v; recLen = n + 1; }
+    }
   }
   float rms = sqrtf((float)(acc / got));
   levelDb = 20.0f * log10f(rms / 32768.0f + 1e-6f);
@@ -140,15 +166,22 @@ static void micChunk() {
   sameRun = allSame ? sameRun + 1 : 0;
   micSilent = sameRun > 30;               // ~0.5 s
 
-  if (state == ST_REC && recLen >= REC_MAX) state = ST_PLAY;   // time is up
+  // Only cap recording length in buffered fallback mode (cold WS / offline) or server mode.
+#if POO_GEMINI_LIVE
+  if (state == ST_REC && !liveInputActive && recLen >= REC_MAX) state = ST_PLAY;
+#else
+  if (state == ST_REC && recLen >= REC_MAX) state = ST_PLAY;
+#endif
 }
 
-// Plays audio pushed over the network while it arrives. First comes the line "POO1 <key>\n",
-// then raw PCM; it ends when the sender closes the connection.
-static void playStream(Client &c, const char *label);
+// Plays audio pushed over the network while it arrives. First comes the line:
+//   "POO1 <key>\n"        -> raw PCM, 16 kHz, 16-bit, mono (upsampled to 24 kHz)
+//   "POO1 <key> 24000\n"  -> raw PCM, 24 kHz, 16-bit, mono (native amp rate)
+//   "POO1 <key> RESET\n"  -> factory reset
+static void playStream(Client &c, const char *label, bool input24k);
 
 static void handleAudioPort(WiFiClient &c) {
-  char head[sizeof("POO1 " POO_KEY " RESET") + 8];
+  char head[sizeof("POO1 " POO_KEY " 24000") + 8];
   size_t h = 0;
   uint32_t t0 = millis();
   while (h < sizeof(head) - 1 && millis() - t0 < 1500) {
@@ -164,28 +197,48 @@ static void handleAudioPort(WiFiClient &c) {
     c.stop();
     factoryReset();
   }
-  if (strcmp(head, "POO1 " POO_KEY) != 0) {
+  bool input24k = false;
+  if (strcmp(head, "POO1 " POO_KEY " 24000") == 0) {
+    input24k = true;
+  } else if (strcmp(head, "POO1 " POO_KEY) != 0) {
     Serial.printf("[audio-port] wrong key, closing (%s)\n", c.remoteIP().toString().c_str());
     c.stop();
     return;
   }
-  Serial.printf("[audio-port] %s is sending audio\n", c.remoteIP().toString().c_str());
-  playStream(c, "audio-port");
+  Serial.printf("[audio-port] %s is sending %s audio\n",
+                c.remoteIP().toString().c_str(), input24k ? "24 kHz" : "16 kHz");
+  playStream(c, "audio-port", input24k);
 }
 
-// Audio from the network first fills this ring (PSRAM, 2 s) and the speaker plays from it: if
-// Wi-Fi stalls for a moment there is still audio in the ring, so playback doesn't break up. The
-// server sends audio faster than real time.
-static const size_t RING_SIZE = 64000;      // 2 s (16 kHz, 16-bit)
+#if POO_GEMINI_LIVE
+// Audio from the network first fills this ring (PSRAM, 16 s at 24 kHz) and the speaker plays from it:
+// Gemini Live emits replies in a burst faster than real time, so a 16 s ring absorbs an entire reply
+// without stalling the WebSocket and makes playback immune to mid-reply Wi-Fi blips.
+static const size_t RING_SIZE = 768000;     // 16 s (24 kHz, 16-bit, mono)
+static const size_t START_FILL = 12000;     // start playing once 250 ms are buffered (less if the stream has ended)
+#else
+// Audio from the network first fills this ring (PSRAM, 2 s) and the speaker plays from it.
+static const size_t RING_SIZE = 64000;      // 2 s (16 kHz, 16-bit, mono)
 static const size_t START_FILL = 8000;      // start playing once 250 ms are buffered (less if the stream has ended)
+#endif
 static uint8_t *ring = nullptr;
-static char lastPlay[112] = "";             // summary of the last playback; sent with the next request
+static char lastPlay[112] = "";             // summary of the last playback
 
-// Plays raw PCM (16 kHz, 16-bit, mono) from the connection while it arrives; ends when the sender closes.
-static void playStream(Client &c, const char *label) {
-  static int16_t out[CHUNK * 2];
+// Plays raw PCM (16-bit, mono) from the connection while it arrives; ends when the sender closes.
+static void playStream(Client &c, const char *label, bool input24k) {
+  static int16_t out[AMP_CHUNK * 2];
+#if POO_GEMINI_LIVE
+  static int16_t in16[CHUNK];
+  static int16_t up24[AMP_CHUNK + 2];
+  poo_gemini::Upsampler16to24 upsampler;
+  upsampler.reset();
+#else
+  (void)input24k;
+#endif
+
   state = ST_PLAY;
-  size_t head = 0, filled = 0, total = 0, minFill = RING_SIZE;   // head: position of the oldest sample in the ring (always even)
+  size_t head = 0, filled = 0, total = 0, minFill = RING_SIZE;
+  const size_t startNeed = input24k ? START_FILL : 8000;
   uint32_t t0 = millis(), last = t0, firstAudio = 0, lastWrite = 0, maxGap = 0, waited = 0, waitStart = 0;
   int gaps = 0;
   bool playing = false, ended = false;
@@ -209,7 +262,7 @@ static void playStream(Client &c, const char *label) {
     }
     // 2) don't play before enough is buffered; if it runs dry, buffer again
     if (!playing) {
-      if (filled >= START_FILL || (ended && filled >= 2)) {
+      if (filled >= startNeed || (ended && filled >= 2)) {
         playing = true;
         if (!firstAudio) firstAudio = millis();
         if (waitStart) { waited += millis() - waitStart; waitStart = 0; }
@@ -221,41 +274,165 @@ static void playStream(Client &c, const char *label) {
       }
     }
     // 3) play at most 16 ms from the ring
-    size_t n = min(filled / 2, (size_t)CHUNK);
-    if (n == 0) {
-      if (ended) break;
-      playing = false; gaps++; waitStart = millis(); lastWrite = 0;
-      continue;
+    size_t nOut = 0;
+#if POO_GEMINI_LIVE
+    const int16_t *playPtr = nullptr;
+    if (input24k) {
+      nOut = min(filled / 2, (size_t)AMP_CHUNK);
+      if (nOut == 0) {
+        if (ended) break;
+        playing = false; gaps++; waitStart = millis(); lastWrite = 0;
+        continue;
+      }
+      if (!ended) minFill = min(minFill, filled);
+      for (size_t k = 0; k < nOut; k++) {
+        size_t pos = (head + 2 * k) % RING_SIZE;
+        up24[k] = (int16_t)((uint16_t)ring[pos] | ((uint16_t)ring[(pos + 1) % RING_SIZE] << 8));
+      }
+      head = (head + 2 * nOut) % RING_SIZE;
+      filled -= 2 * nOut;
+      playPtr = up24;
+    } else {
+      size_t nIn = min(filled / 2, (size_t)CHUNK);
+      if (nIn == 0) {
+        if (ended) {
+          size_t tail = upsampler.flush(up24, AMP_CHUNK + 2);
+          if (tail > 0) {
+            for (size_t k = 0; k < tail; k++) {
+              float s = up24[k] * NET_VOLUME;
+              if (s > 32767) s = 32767;
+              if (s < -32768) s = -32768;
+              out[2 * k] = out[2 * k + 1] = (int16_t)s;
+            }
+            amp.write((uint8_t *)out, tail * 4);
+            total += tail;
+          }
+          break;
+        }
+        playing = false; gaps++; waitStart = millis(); lastWrite = 0;
+        continue;
+      }
+      if (!ended) minFill = min(minFill, filled);
+      for (size_t k = 0; k < nIn; k++) {
+        size_t pos = (head + 2 * k) % RING_SIZE;
+        in16[k] = (int16_t)((uint16_t)ring[pos] | ((uint16_t)ring[(pos + 1) % RING_SIZE] << 8));
+      }
+      head = (head + 2 * nIn) % RING_SIZE;
+      filled -= 2 * nIn;
+      nOut = upsampler.process(in16, nIn, up24, AMP_CHUNK + 2);
+      playPtr = up24;
     }
-    if (!ended) minFill = min(minFill, filled);   // only while the stream is still arriving, not the final drain
+
     double acc = 0;
-    for (size_t k = 0; k < n; k++) {
-      float s = *(int16_t *)(ring + (head + 2 * k) % RING_SIZE) * NET_VOLUME;
+    for (size_t k = 0; k < nOut; k++) {
+      float s = playPtr[k] * NET_VOLUME;
       if (s > 32767) s = 32767;
       if (s < -32768) s = -32768;
       out[2 * k] = out[2 * k + 1] = (int16_t)s;
       acc += (double)s * s;
     }
-    head = (head + 2 * n) % RING_SIZE;
-    filled -= 2 * n;
-    mouthLevel = fminf(1.0f, sqrtf((float)(acc / n)) / 32768.0f * 6.0f);
+#else
+    nOut = min(filled / 2, (size_t)AMP_CHUNK);
+    if (nOut == 0) {
+      if (ended) break;
+      playing = false; gaps++; waitStart = millis(); lastWrite = 0;
+      continue;
+    }
+    if (!ended) minFill = min(minFill, filled);
+    double acc = 0;
+    for (size_t k = 0; k < nOut; k++) {
+      size_t pos = (head + 2 * k) % RING_SIZE;
+      int16_t smp = (int16_t)((uint16_t)ring[pos] | ((uint16_t)ring[(pos + 1) % RING_SIZE] << 8));
+      float s = smp * NET_VOLUME;
+      if (s > 32767) s = 32767;
+      if (s < -32768) s = -32768;
+      out[2 * k] = out[2 * k + 1] = (int16_t)s;
+      acc += (double)s * s;
+    }
+    head = (head + 2 * nOut) % RING_SIZE;
+    filled -= 2 * nOut;
+#endif
+    mouthLevel = fminf(1.0f, sqrtf((float)(acc / max((size_t)1, nOut))) / 32768.0f * 6.0f);
     uint32_t nowMs = millis();
-    if (lastWrite) maxGap = max(maxGap, nowMs - lastWrite);   // time between two speaker writes (DMA holds ~90 ms)
-    amp.write((uint8_t *)out, n * 4);
+    if (lastWrite) maxGap = max(maxGap, nowMs - lastWrite);
+    amp.write((uint8_t *)out, nOut * 4);
     lastWrite = millis();
-    total += n;
+    total += nOut;
   }
   c.stop();
   playSilence(100);
   mouthLevel = 0;
-  char minBuf[12] = "-";                    // "-": the stream had ended before playback started
-  if (minFill != RING_SIZE) snprintf(minBuf, sizeof minBuf, "%ums", (unsigned)(minFill / 32));
+  char minBuf[12] = "-";
+  if (minFill != RING_SIZE) snprintf(minBuf, sizeof minBuf, "%ums", (unsigned)(minFill / (input24k ? 48 : 32)));
   snprintf(lastPlay, sizeof(lastPlay), "%s %.1fs gaps=%d waited=%lums minbuf=%s maxgap=%lums first=%lums",
-           label, (float)total / SAMPLE_RATE, gaps, (unsigned long)waited, minBuf,
+           label, (float)total / AMP_SAMPLE_RATE, gaps, (unsigned long)waited, minBuf,
            (unsigned long)maxGap, (unsigned long)(firstAudio ? firstAudio - t0 : 0));
   Serial.printf("[%s] %s\n", label, lastPlay);
 }
 
+#if POO_GEMINI_LIVE
+// Sends the recording directly to Gemini Live (gemini-live-1) and streams the reply while it arrives.
+// Returns false if Gemini can't be reached so Poo falls back to playing the recording back.
+static bool askGeminiLive() {
+  if (!wifiUp) {
+    Serial.println("[gemini] no wifi, playing the recording back myself");
+    return false;
+  }
+  return geminiLiveTalk(
+      recBuf, recLen,
+      ring, RING_SIZE, START_FILL,
+      NET_VOLUME, amp,
+      []() { state = ST_THINK; },
+      []() { state = ST_PLAY; },
+      [](float m) { mouthLevel = m; },
+      playSilence,
+      []() { return (bool)interruptRequested; },
+      lastPlay, sizeof(lastPlay));
+}
+
+// Plays the 16 kHz recording offline (upsampled to 24 kHz for the amp).
+static void playRecording() {
+  static int16_t up[AMP_CHUNK + 2];
+  static int16_t out[(AMP_CHUNK + 2) * 2];
+  poo_gemini::Upsampler16to24 upsampler;
+  upsampler.reset();
+  size_t n = recLen;
+  int pk = 1;
+  for (size_t i = 0; i < n; i++) pk = max(pk, abs((int)recBuf[i]));
+  float g = fminf(MAX_PLAY_GAIN, 0.9f * 32767.0f / pk) * PLAY_VOLUME;
+  Serial.printf("[play] %.1f s, recording peak %.1f dBFS, gain x%.2f\n",
+                (float)n / MIC_SAMPLE_RATE, 20.0f * log10f(pk / 32768.0f), g);
+
+  for (size_t i = 0; i < n; i += CHUNK) {
+    if (interruptRequested) break;
+    size_t nIn = min((size_t)CHUNK, n - i);
+    size_t nOut = upsampler.process(recBuf + i, nIn, up, AMP_CHUNK + 2);
+    double acc = 0;
+    for (size_t k = 0; k < nOut; k++) {
+      float s = up[k] * g;
+      if (s > 32767) s = 32767;
+      if (s < -32768) s = -32768;
+      out[2 * k] = out[2 * k + 1] = (int16_t)s;
+      acc += (double)s * s;
+    }
+    float rms = sqrtf((float)(acc / max((size_t)1, nOut))) / 32768.0f;
+    mouthLevel = fminf(1.0f, rms * 6.0f);
+    amp.write((uint8_t *)out, nOut * 4);
+  }
+  size_t tail = upsampler.flush(up, AMP_CHUNK + 2);
+  if (tail > 0) {
+    for (size_t k = 0; k < tail; k++) {
+      float s = up[k] * g;
+      if (s > 32767) s = 32767;
+      if (s < -32768) s = -32768;
+      out[2 * k] = out[2 * k + 1] = (int16_t)s;
+    }
+    amp.write((uint8_t *)out, tail * 4);
+  }
+  playSilence(100);
+  mouthLevel = 0;
+}
+#else
 // Sends the recording to the Poo server and plays the spoken reply while it arrives.
 // Returns false if the server can't be reached.
 static bool askServer() {
@@ -293,7 +470,7 @@ static bool askServer() {
   }
   Serial.printf("[server] reply %d, first byte after %lu ms\n", code, (unsigned long)(millis() - t0));
   if (code != 200 || !headersDone) { c.stop(); return false; }
-  playStream(c, "server");
+  playStream(c, "server", false);
   return true;
 }
 
@@ -323,8 +500,13 @@ static void playRecording() {
   playSilence(100);
   mouthLevel = 0;
 }
+#endif
 
-// Short sounds for network events: 1 connected (rising), -1 failed (falling), 2 setup opened (ding-dong)
+// Short sounds for network events:
+//   1  connected (rising)
+//  -1  failed (falling)
+//  -2  Gemini unreachable / fallback chirp (short 2-note descending)
+//   2  setup opened (ding-dong)
 static void playEffect(int8_t kind) {
   const float v = 0.22f * PLAY_VOLUME / 0.30f;
   if (kind == 1) {
@@ -333,6 +515,10 @@ static void playEffect(int8_t kind) {
   } else if (kind == -1) {
     const float n[] = {392.0f, 329.63f, 261.63f};
     for (float f : n) playTone(f, 180, v);
+  } else if (kind == -2) {
+    playTone(440.0f, 90, v);
+    playSilence(30);
+    playTone(330.0f, 120, v);
   } else {
     playTone(880.0f, 120, v);
     playSilence(60);
@@ -367,8 +553,12 @@ static void audioTask(void *) {
     }
   }
   state = ST_IDLE;
+#if POO_GEMINI_LIVE
+  Serial.println("[audio] ready. Hold the screen and talk: on release Poo talks directly to Gemini Live.");
+  uint32_t lastGeminiPoll = 0;
+#else
   Serial.println("[audio] ready. Hold the screen and talk: on release Poo asks the server and plays the answer.");
-
+#endif
   for (;;) {
     if (state == ST_IDLE && soundRequest) {
       int8_t kind = soundRequest;
@@ -377,6 +567,117 @@ static void audioTask(void *) {
       for (int i = 0; i < 8 && micOk; i++) micChunk();
       continue;
     }
+#if POO_GEMINI_LIVE
+    if (state == ST_IDLE && geminiWarmupRequest) {
+      geminiWarmupRequest = false;
+      if (wifiUp) geminiLiveConnect();
+      continue;
+    }
+    if (state == ST_IDLE && wifiUp && geminiReconnectRequest) {
+      geminiReconnectRequest = false;
+      geminiLiveClose(true); // clear resume handle so new voice/lang/key take effect
+      geminiLiveConnect();
+      continue;
+    }
+    if (state == ST_IDLE && millis() - lastGeminiPoll >= 250) {
+      lastGeminiPoll = millis();
+      geminiLivePoll(lastGeminiPoll, wifiUp);
+    }
+    if (state == ST_IDLE) {
+      if (liveInputActive) {
+        // Guard against an orphaned activityStart if Core 1 cancelled back to ST_IDLE
+        geminiLiveClose(false);
+        Serial.println("[gemini] cancelled orphaned live turn");
+      }
+      liveInputActive = false;
+      liveInputFailed = false;
+      recSent = 0;
+      recWrapped = false;
+    }
+    if (state == ST_REC && micOk) {
+      micChunk();
+      if (!liveInputActive && !liveInputFailed && recTotalSamples >= LIVE_MIN_START_SAMPLES &&
+          wifiUp && geminiLiveIsWarm()) {
+        size_t n = recLen;
+        if (geminiLiveBeginInput() && geminiLiveSendInput(recBuf, n)) {
+          liveInputActive = true;
+          recSent = n; // keep full recBuf[0..recLen) for retry/fallback up to 15 s
+          Serial.println("[gemini] live mic streaming started");
+        } else {
+          liveInputFailed = true;
+          geminiLiveClose(false);
+          Serial.println("[gemini] live start failed, buffering for fallback");
+        }
+      } else if (liveInputActive) {
+        size_t avail = recLen - recSent;
+        if (avail >= LIVE_CHUNK_SAMPLES) {
+          if (geminiLiveSendInput(recBuf + recSent, avail)) {
+            recSent += avail;
+            // Wrap only past 15 s so live streaming stays unlimited while preserving retry buffer <= 15 s
+            if (recLen + LIVE_CHUNK_SAMPLES >= REC_MAX) {
+              recLen = 0;
+              recSent = 0;
+              recWrapped = true;
+            }
+          } else {
+            liveInputActive = false;
+            liveInputFailed = true;
+            geminiLiveClose(false);
+            Serial.println("[gemini] live stream dropped, buffering remainder");
+          }
+        }
+        if (liveInputActive) geminiLiveDrainWhileRecording();
+      }
+    } else if (state == ST_PLAY) {
+      if (ampOk) {
+        bool ok = false;
+        if (liveInputActive) {
+          size_t tailStart = recSent;
+          size_t tailLen = (recLen > tailStart) ? (recLen - tailStart) : 0;
+          ok = geminiLiveFinishInput(
+              recBuf + tailStart, tailLen,
+              ring, RING_SIZE, START_FILL,
+              NET_VOLUME, amp,
+              []() { state = ST_THINK; },
+              []() { state = ST_PLAY; },
+              [](float m) { mouthLevel = m; },
+              playSilence,
+              []() { return (bool)interruptRequested; },
+              lastPlay, sizeof(lastPlay));
+          liveInputActive = false;
+          liveInputFailed = false;
+          // If live turn failed and full audio is still in recBuf (<= 15 s), retry buffered once!
+          if (!ok && !interruptRequested && !recWrapped && recLen > 0) {
+            Serial.println("[gemini] live turn failed, retrying buffered once");
+            ok = askGeminiLive();
+          }
+          if (!ok && !interruptRequested && recLen > 0) {
+            playEffect(-2);
+            playRecording();
+          }
+        } else {
+          ok = askGeminiLive();
+          liveInputFailed = false;
+          if (!ok && !interruptRequested) {
+            playEffect(-2);
+            playRecording();
+          }
+        }
+      }
+      // Drop the microphone data that piled up while playing
+      for (int i = 0; i < 8 && micOk; i++) micChunk();
+      recLen = 0;
+      recTotalSamples = 0;
+      recSent = 0;
+      recWrapped = false;
+      if (interruptRequested) {
+        interruptRequested = false;
+        state = touchHeld ? ST_REC : ST_IDLE; // seamless barge-in if finger is still held
+      } else {
+        state = ST_IDLE;
+      }
+    } else if (audioPortOpen && state == ST_IDLE && ampOk) {
+#else
     if (state == ST_IDLE && selfTestRequest) {
       selfTestRequest = false;
       internetSelfTest();
@@ -387,8 +688,10 @@ static void audioTask(void *) {
       // Drop the microphone data that piled up while playing
       for (int i = 0; i < 8 && micOk; i++) micChunk();
       recLen = 0;
+      recTotalSamples = 0;
       state = ST_IDLE;
     } else if (audioPortOpen && state == ST_IDLE && ampOk) {
+#endif
       WiFiClient c = audioPort.accept();
       if (c) {
         handleAudioPort(c);
@@ -536,10 +839,17 @@ static void drawFace(uint32_t now) {
     gfx->fillArc(120, 128, 48, 40, 25, 155, C_MOUTH);          // smile
   }
 
-  // Status line and errors
+  // Status line, connection dot, and errors
   if (!micOk || micSilent) centerText(TXT_NO_MIC, 40, C_RED);
   if (!ampOk) centerText(TXT_AMP_ERROR, 22, C_RED);
   if (!touchOk) centerText(TXT_NO_TOUCH, 58, C_RED, 1);
+#if POO_GEMINI_LIVE
+  if (ampOk) {
+    // Subtle top dot: green = Gemini warm, amber = Wi-Fi up (idle/reconnecting), red = offline
+    uint16_t dot = !wifiUp ? C_RED : (geminiWarmUi ? C_GREEN : C_YELLOW);
+    gfx->fillCircle(120, 18, 4, dot);
+  }
+#endif
   centerText(netText, 214, wifiUp ? C_TEXT : C_RED, 1);
   if (st == ST_IDLE) centerText(TXT_HOLD_TO_TALK, 200, C_TEXT, 1);
   else if (st == ST_THINK) {
@@ -548,7 +858,7 @@ static void drawFace(uint32_t now) {
     centerText(b, 200, C_TEXT, 1);
   } else if (st == ST_REC) {
     char b[24];
-    snprintf(b, sizeof b, TXT_LISTENING, (float)recLen / SAMPLE_RATE);
+    snprintf(b, sizeof b, TXT_LISTENING, (float)recTotalSamples / MIC_SAMPLE_RATE);
     centerText(b, 200, C_TEXT, 1);
   }
 
@@ -578,19 +888,26 @@ void setup() {
   if (!recBuf) Serial.println("[audio] could not allocate the recording buffer");
   ring = (uint8_t *)ps_malloc(RING_SIZE);
   if (!ring) Serial.println("[audio] could not allocate the playback buffer");
+#if POO_GEMINI_LIVE
+  geminiLiveInit();
+#endif
 
   mic.setPins(PIN_MIC_SCK, PIN_MIC_WS, -1, PIN_MIC_SD);
-  micOk = mic.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_32BIT,
+  micOk = mic.begin(I2S_MODE_STD, MIC_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_32BIT,
                     I2S_SLOT_MODE_STEREO) && recBuf;          // both channels: we check at startup which one carries audio
-  Serial.printf("[mic] I2S %s (SCK=%d WS=%d SD=%d)\n", micOk ? "on" : "FAILED",
-                PIN_MIC_SCK, PIN_MIC_WS, PIN_MIC_SD);
+  Serial.printf("[mic] I2S %s (%d Hz, SCK=%d WS=%d SD=%d)\n", micOk ? "on" : "FAILED",
+                MIC_SAMPLE_RATE, PIN_MIC_SCK, PIN_MIC_WS, PIN_MIC_SD);
 
   amp.setPins(PIN_AMP_BCLK, PIN_AMP_LRC, PIN_AMP_DIN);
-  ampOk = amp.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO) && ring;
-  Serial.printf("[amp] I2S %s (BCLK=%d LRC=%d DIN=%d)\n", ampOk ? "on" : "FAILED",
-                PIN_AMP_BCLK, PIN_AMP_LRC, PIN_AMP_DIN);
+  ampOk = amp.begin(I2S_MODE_STD, AMP_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO) && ring;
+  Serial.printf("[amp] I2S %s (%d Hz, BCLK=%d LRC=%d DIN=%d)\n", ampOk ? "on" : "FAILED",
+                AMP_SAMPLE_RATE, PIN_AMP_BCLK, PIN_AMP_LRC, PIN_AMP_DIN);
 
+#if POO_GEMINI_LIVE
+  xTaskCreatePinnedToCore(audioTask, "audio", 12288, nullptr, 5, nullptr, 0);
+#else
   xTaskCreatePinnedToCore(audioTask, "audio", 8192, nullptr, 5, nullptr, 0);
+#endif
   netBegin();
 }
 
@@ -610,15 +927,26 @@ void loop() {
   if (touchOk && now - lastTouch >= 20) {
     lastTouch = now;
     bool down = touchDown();
+#if POO_GEMINI_LIVE
+    touchHeld = down;
+#endif
     if (down && !wasDown && state == ST_IDLE) {
       recLen = 0;
+      recTotalSamples = 0;
       state = ST_REC;
       Serial.println("[touch] pressed -> listening");
+#if POO_GEMINI_LIVE
+    } else if (down && !wasDown && (state == ST_PLAY || state == ST_THINK)) {
+      interruptRequested = true;
+      Serial.println("[touch] pressed -> interrupting playback");
+#endif
     } else if (!down && wasDown && state == ST_REC) {
-      if (recLen > SAMPLE_RATE * 3 / 10) {
+      if (recTotalSamples > MIC_SAMPLE_RATE * 3 / 10) {
         state = ST_PLAY;
-        Serial.printf("[touch] released -> sending %.1f s recording\n", (float)recLen / SAMPLE_RATE);
+        Serial.printf("[touch] released -> sending %.1f s\n", (float)recTotalSamples / MIC_SAMPLE_RATE);
       } else {
+        recLen = 0;
+        recTotalSamples = 0;
         state = ST_IDLE;
         // 5 quick taps within 3 s: open/close Wi-Fi setup
         static uint32_t firstTap = 0;
