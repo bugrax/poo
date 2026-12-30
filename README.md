@@ -92,6 +92,35 @@ A picture-first, flat-pack style booklet walks through the whole build: parts, s
 
 The booklet is generated from code: see [`docs/booklet/`](docs/booklet).
 
+## Serverless mode (Gemini Live — no server, no ElevenLabs)
+
+If you don't want to run a backend server or pay for ElevenLabs, Poo can connect **directly from the ESP32-S3 to Gemini Live (`gemini-live-1`) over `wss://`**.
+
+```mermaid
+flowchart LR
+  P["Poo<br/>ESP32-S3 + round LCD"] -- "live 16 kHz PCM (wss://)" --> G["Gemini Live API<br/>(gemini-live-1)"]
+  G -- "live 24 kHz PCM (wss://)" --> P
+```
+
+- **How to enable:** in `firmware/poo/secrets.h`, set `GEMINI_API_KEY` and leave `SERVER_HOST` commented out. Mode selection is automatic (`POO_GEMINI_LIVE = 1` when `GEMINI_API_KEY` is defined without `SERVER_HOST`).
+- **Low latency & warm session:** keeps a persistent TLS + WebSocket connection open across turns (with 25 s keepalive PING / 10 s PONG check, `GoAway` + session resumption, and 10-minute idle memory reset). Mic audio streams live while you hold the screen, and native **24 kHz** replies start playing as soon as 250 ms arrives into a 16 s PSRAM ring buffer.
+- **Bilingual by default:** omits `languageCode` so Poo automatically matches English or Turkish (can be locked on the phone setup page or via `GEMINI_LANG_CODE`).
+- **Phone setup page (`192.168.4.1`):** configure voice (all 30 standard Gemini voices + `tr-tr-tutor-1` / `tr-tr-storyteller-1` + free-text custom voice input), **Cartoon voice** pitch shift (`Off`, `+2`, `+3.5`, `+5` semitones), language/accent, model, and API key (stored in NVS, never echoed back).
+- **Audition voices without a server:**
+  ```sh
+  python3 tools/poo_gemini_voice.py list [filter]      # lists all Gemini prebuilt voices (paginated)
+  python3 tools/poo_gemini_voice.py presets            # audition playful presets on Poo
+  python3 tools/poo_gemini_voice.py try Puck "Hi Poo!" # speak a test line in any voice
+  ```
+- **Host tests & macOS live simulator:**
+  ```sh
+  clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I firmware/poo tests/test_gemini_proto.cpp -o /tmp/test_gemini_proto && /tmp/test_gemini_proto
+  clang++ -std=c++17 -Wall -Wextra -Werror -I firmware/poo -I /opt/homebrew/opt/openssl@3/include -L /opt/homebrew/opt/openssl@3/lib tests/test_live_mac.cpp -lssl -lcrypto -o /tmp/test_live_mac && /tmp/test_live_mac --help
+  ```
+- **Trade-offs vs. Server mode:** Server mode keeps your API keys off the device, lets you write parent conversation logs, and supports ElevenLabs / Whisper. Serverless mode needs no always-on server and gives lower latency with direct Gemini Live streaming, but stores `GEMINI_API_KEY` on the ESP32-S3 (and has no server-side parent log file).
+
+> **Note:** `server/` and `tools/poo_voice.py` remain unchanged for self-hosted server mode (`SERVER_HOST` set in `secrets.h`).
+
 ## Server
 
 Poo needs a small server that holds the API keys: any always-on machine at home (a mini PC, a Raspberry Pi, a NAS with Docker).
